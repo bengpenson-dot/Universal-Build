@@ -1,0 +1,13 @@
+{
+  "original_archive": "VIctory-NVIDIA-main.rar",
+  "sha256": "f106c45bbcfd21a6200e1d33438525c9b03a5c003c2d1902508fbe0be8bcb144",
+  "original_file_count": 294,
+  "modified_original_files": [
+    "apps/victory/src/main.rs",
+    "apps/victory/src/translate.rs",
+    "crates/victory-shader/src/emit/shader.rs",
+    "crates/victory-shader/src/emit/host.rs"
+  ],
+  "native_compilation": "not run in this environment",
+  "python_checks": "syntax, environment isolation, complete asset directory check passed"
+}

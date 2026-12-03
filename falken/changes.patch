@@ -1,0 +1,215 @@
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -554,6 +554,9 @@
+                 }
+             }
+         }
++        if self.pixel {
++            falken_isolate_front_face(&mut self.inputs);
++        }
+         let ud_size = (self.user_data * 4).next_multiple_of(16);
+         self.fix_user_data_size(ud_size);
+         // The clean-up, before anything is declared about the code: a
+@@ -1011,3 +1014,68 @@
+         Some(self.m.md_node(list))
+     }
+ }
++
++// Separate rasterizer-generated front-face input from interpolated varyings.
++// Do this after lowering so element IDs and relative component indices in
++// loadInput instructions remain unchanged, but before container metadata.
++fn falken_isolate_front_face(elements: &mut [SigElement]) {
++    let Some(id) = elements.iter().position(|e| e.kind == 13 && e.cols == 1) else {
++        return;
++    };
++    // Multiple front-face elements indicate an unexpected signature; don't guess.
++    if elements.iter().filter(|e| e.kind == 13).count() != 1 {
++        return;
++    }
++    let Some(row) = elements[id].row else { return };
++    let conflict = elements.iter().enumerate().any(|(i, e)| {
++        i != id && e.row == Some(row) && e.interp != 1
++    });
++    if conflict {
++        // Keep every producer-linked varying where it was. Only the system
++        // value moves; it has no matching varying in the producer stage.
++        let Some(last) = elements.iter().filter_map(|e| e.row).max() else { return };
++        let Some(next) = last.checked_add(1).filter(|&r| r < 32) else { return };
++        elements[id].row = Some(next);
++        elements[id].col = 0;
++    }
++    elements[id].interp = 1;
++}
++
++#[cfg(test)]
++mod falken_front_face_tests {
++    use super::*;
++    fn varying(row: u32, col: u8) -> SigElement {
++        SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9,
++            interp: 2, row: Some(row), col, cols: 1, usage: 1, half: false }
++    }
++    fn face(row: u32, col: u8) -> SigElement {
++        SigElement { name: "SV_IsFrontFace".into(), index: 0, kind: 13, comp: 5,
++            interp: 1, row: Some(row), col, cols: 1, usage: 1, half: false }
++    }
++    #[test]
++    fn separates_only_system_value_and_preserves_element_ids() {
++        let mut sig = vec![varying(7, 0), face(7, 1), varying(8, 0)];
++        let original = sig.clone();
++        falken_isolate_front_face(&mut sig);
++        assert_eq!(sig[0], original[0]);
++        assert_eq!(sig[2], original[2]);
++        assert_eq!(sig[1], face(9, 0));
++        let once = sig.clone();
++        falken_isolate_front_face(&mut sig);
++        assert_eq!(sig, once);
++    }
++    #[test]
++    fn leaves_valid_signature_unchanged() {
++        let mut sig = vec![varying(7, 0), face(8, 0)];
++        let original = sig.clone();
++        falken_isolate_front_face(&mut sig);
++        assert_eq!(sig, original);
++    }
++    #[test]
++    fn refuses_to_exceed_register_budget() {
++        let mut sig = vec![varying(7, 0), face(7, 1), varying(31, 0)];
++        let original = sig.clone();
++        falken_isolate_front_face(&mut sig);
++        assert_eq!(sig, original);
++    }
++}
+
+--- a/crates/victory-shader/src/emit/host.rs
++++ b/crates/victory-shader/src/emit/host.rs
+@@ -233,6 +233,26 @@
+             }
+             Ok(Host { device })
+         }
++    }
++
++    /// Hardware capability for offline translation, using the same adapter as the pipeline checks.
++    pub fn falken_max_wave(&self) -> Result<u32, String> {
++        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
++        // SAFETY: the query writes exactly the supplied feature structure.
++        unsafe {
++            self.device.CheckFeatureSupport(
++                D3D12_FEATURE_D3D12_OPTIONS1,
++                (&raw mut waves).cast(),
++                size_of_val(&waves) as u32,
++            ).map_err(err)?;
++        }
++        eprintln!("FALKEN host waves: supported={} min={} max={}",
++            waves.WaveOps.as_bool(), waves.WaveLaneCountMin, waves.WaveLaneCountMax);
++        if std::env::var_os("VICTORY_D3D12_DEBUG").is_some()
++            && self.device.cast::<ID3D12InfoQueue>().is_err() {
++            eprintln!("FALKEN: D3D12 debug info queue unavailable (Windows Graphics Tools optional feature)");
++        }
++        Ok(if waves.WaveOps.as_bool() { waves.WaveLaneCountMax } else { 0 })
+     }
+ 
+     /// The root signature translated shaders expect: user data per stage
+@@ -390,7 +410,7 @@
+     /// The error with the debug layer's messages since the last call, if
+     /// the layer is on (`VICTORY_D3D12_DEBUG`).
+     fn explained(&self, e: windows::core::Error) -> String {
+-        let mut text = err(e);
++        let mut text = format!("HRESULT {:#010x}: {}", e.code().0 as u32, err(e));
+         let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {
+             return text;
+         };
+
+--- a/apps/victory/src/translate.rs
++++ b/apps/victory/src/translate.rs
+@@ -262,7 +262,12 @@
+         );
+     }
+     if pipelines {
+-        Host::new(false).map_err(anyhow::Error::msg)?;
++        let host = Host::new(false).map_err(anyhow::Error::msg)?;
++        // Set this once before starting workers. Explicit overrides retain their meaning.
++        if std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse::<u32>().ok()).is_none() {
++            let waves = host.falken_max_wave().map_err(anyhow::Error::msg)?;
++            victory_shader::emit::set_host_max_wave(waves);
++        }
+     }
+     let pairs: Vec<(String, String)> = std::env::var("VICTORY_PAIRS")
+         .unwrap_or_default()
+
+--- a/apps/victory/src/main.rs
++++ b/apps/victory/src/main.rs
+@@ -401,6 +401,10 @@
+ fn main() -> Result<()> {
+     #[cfg(windows)]
+     match_d3d12_core();
++    #[cfg(windows)]
++    if std::env::var_os("FALKEN_AGILITY_CHECK").is_some() {
++        return falken_agility::check();
++    }
+     // Before anything else can take the address space it needs.
+     #[cfg(windows)]
+     victory_hle::reserve_upload_space();
+@@ -627,3 +631,6 @@
+         assert_eq!(super::exported_sdk_version(b"MZ"), None);
+     }
+ }
++
++#[cfg(windows)]
++mod falken_agility;
+
+--- /dev/null
++++ b/apps/victory/src/falken_agility.rs
+@@ -0,0 +1,53 @@
++pub fn check() -> anyhow::Result<()> {
++    use std::ffi::c_void;
++    use std::ptr::{null, null_mut};
++    #[repr(C)]
++    struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
++    #[repr(C)]
++    struct Desc { parameter_count: u32, parameters: *const c_void,
++        sampler_count: u32, samplers: *const c_void, flags: u32 }
++    #[repr(C)]
++    struct VersionedDesc { version: u32, desc: Desc }
++    #[link(name = "d3d12")]
++    unsafe extern "system" {
++        fn D3D12CreateDevice(adapter: *const c_void, level: u32, iid: *const Guid, device: *mut *mut c_void) -> i32;
++        fn D3D12SerializeVersionedRootSignature(desc: *const VersionedDesc, blob: *mut *mut c_void, error: *mut *mut c_void) -> i32;
++    }
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
++        fn GetModuleFileNameW(module: *mut c_void, path: *mut u16, count: u32) -> u32;
++    }
++    unsafe fn release(ptr: *mut c_void) {
++        if !ptr.is_null() {
++            // SAFETY: successful COM outputs expose IUnknown::Release at slot 2.
++            let table = unsafe { *(ptr as *const *const usize) };
++            let call: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { std::mem::transmute(*table.add(2)) };
++            unsafe { call(ptr) };
++        }
++    }
++    let iid = Guid { a: 0x189819f1, b: 0x1db6, c: 0x4b57, d: [0xbe,0x54,0x18,0x21,0x33,0x9b,0x85,0xf7] };
++    let mut device = null_mut();
++    // SAFETY: null adapter selects the default adapter; IID and output are valid.
++    let hr = unsafe { D3D12CreateDevice(null(), 0xb000, &iid, &mut device) };
++    let made_device = !device.is_null();
++    unsafe { release(device); }
++    anyhow::ensure!(hr >= 0 && made_device, "D3D12CreateDevice failed: {:#x}", hr as u32);
++    let name: Vec<u16> = "D3D12Core.dll".encode_utf16().chain([0]).collect();
++    let mut path = [0u16; 2048];
++    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
++    anyhow::ensure!(!module.is_null(), "D3D12Core.dll not loaded");
++    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
++    anyhow::ensure!(len > 0 && len < path.len(), "Could not identify D3D12Core.dll path");
++    println!("D3D12 runtime: {}", String::from_utf16_lossy(&path[..len]));
++    for flags in [0x401, 0xc00, 0xc01] {
++        let desc = VersionedDesc { version: 2, desc: Desc { parameter_count: 0, parameters: null(), sampler_count: 0, samplers: null(), flags } };
++        let (mut blob, mut error) = (null_mut(), null_mut());
++        let hr = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, &mut error) };
++        let made_blob = !blob.is_null();
++        unsafe { release(blob); release(error); }
++        anyhow::ensure!(hr >= 0 && made_blob, "Root signature {flags:#x} rejected: {:#x}", hr as u32);
++        println!("PASS root-signature flags {flags:#x}");
++    }
++    Ok(())
++}
